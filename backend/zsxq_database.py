@@ -90,6 +90,11 @@ class ZSXQDatabase:
                 article_id TEXT,
                 article_url TEXT,
                 inline_article_url TEXT,
+                content TEXT,
+                content_format TEXT,
+                download_status TEXT DEFAULT 'pending',
+                local_path TEXT,
+                content_fetched_at TIMESTAMP,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (topic_id) REFERENCES topics (topic_id)
             )
@@ -254,7 +259,47 @@ class ZSXQDatabase:
         ''')
 
         self.conn.commit()
-    
+        self._migrate_database()
+
+    def _migrate_database(self):
+        """对已存在的数据库执行增量迁移（补列、补索引）。"""
+        migrations = [
+            ('articles', 'content', 'TEXT'),
+            ('articles', 'content_format', 'TEXT'),
+            ('articles', 'download_status', "TEXT DEFAULT 'pending'"),
+            ('articles', 'local_path', 'TEXT'),
+            ('articles', 'content_fetched_at', 'TIMESTAMP'),
+        ]
+        for table, column, definition in migrations:
+            try:
+                self.cursor.execute(f"PRAGMA table_info({table})")
+                columns = [row[1] for row in self.cursor.fetchall()]
+                if column not in columns:
+                    self.cursor.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                    )
+                    print(f"📊 添加列: {table}.{column}")
+            except Exception as e:
+                print(f"❌ 迁移失败: {table}.{column} - {e}")
+
+        # topic_id 唯一索引：每个话题至多一篇文章，_upsert_article 依赖它做
+        # INSERT OR IGNORE 去重并保留正文/下载状态。建索引前先清理重复行（保留 id 最小的）。
+        try:
+            self.cursor.execute('''
+                DELETE FROM articles
+                WHERE id NOT IN (
+                    SELECT MIN(id) FROM articles GROUP BY topic_id
+                )
+            ''')
+            self.cursor.execute('''
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_topic_id
+                ON articles (topic_id)
+            ''')
+        except Exception as e:
+            print(f"❌ 迁移失败: articles.topic_id 唯一索引 - {e}")
+
+        self.conn.commit()
+
     def import_topic_data(self, topic_data: Dict[str, Any]) -> bool:
         """导入话题数据到数据库"""
         try:
@@ -955,8 +1000,9 @@ class ZSXQDatabase:
         result = self.cursor.fetchone()
         created_at = result[0] if result else ''
         
+        # 仅更新元数据，不覆盖已下载的正文与下载状态（参照 files 表的续采策略）。
         self.cursor.execute('''
-            INSERT OR REPLACE INTO articles
+            INSERT OR IGNORE INTO articles
             (topic_id, title, article_id, article_url, inline_article_url, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
         ''', (
@@ -967,6 +1013,125 @@ class ZSXQDatabase:
             article_data.get('inline_article_url', ''),
             created_at
         ))
+
+        self.cursor.execute('''
+            UPDATE articles
+            SET title = ?,
+                article_id = ?,
+                article_url = ?,
+                inline_article_url = ?,
+                created_at = ?
+            WHERE topic_id = ?
+        ''', (
+            title,
+            article_id,
+            article_data.get('article_url', ''),
+            article_data.get('inline_article_url', ''),
+            created_at,
+            topic_id
+        ))
+
+    # ----------------------- 文章正文下载相关 -----------------------
+
+    def update_article_content(self, topic_id: int, content: str,
+                               content_format: str = 'html',
+                               local_path: Optional[str] = None,
+                               status: str = 'downloaded') -> bool:
+        """保存文章正文与下载状态。"""
+        try:
+            self.cursor.execute('''
+                UPDATE articles
+                SET content = ?,
+                    content_format = ?,
+                    local_path = ?,
+                    download_status = ?,
+                    content_fetched_at = CURRENT_TIMESTAMP
+                WHERE topic_id = ?
+            ''', (content, content_format, local_path, status, topic_id))
+            self.conn.commit()
+            return self.cursor.rowcount > 0
+        except Exception as e:
+            print(f"❌ 保存文章正文失败: topic_id={topic_id} - {e}")
+            return False
+
+    def mark_article_status(self, topic_id: int, status: str) -> bool:
+        """仅更新文章下载状态（如 failed / pending）。"""
+        try:
+            self.cursor.execute(
+                "UPDATE articles SET download_status = ? WHERE topic_id = ?",
+                (status, topic_id)
+            )
+            self.conn.commit()
+            return self.cursor.rowcount > 0
+        except Exception as e:
+            print(f"❌ 更新文章状态失败: topic_id={topic_id} - {e}")
+            return False
+
+    def get_article_by_topic(self, topic_id: int) -> Optional[Dict[str, Any]]:
+        """按 topic_id 获取单篇文章记录。"""
+        self.cursor.execute('''
+            SELECT topic_id, title, article_id, article_url, inline_article_url,
+                   content, content_format, download_status, local_path, content_fetched_at
+            FROM articles
+            WHERE topic_id = ?
+            LIMIT 1
+        ''', (topic_id,))
+        return self._row_to_article(self.cursor.fetchone())
+
+    def get_articles_for_download(self, status_filter: str = 'pending',
+                                  limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """获取待下载文章列表。status_filter='all' 返回全部。"""
+        sql = '''
+            SELECT topic_id, title, article_id, article_url, inline_article_url,
+                   content, content_format, download_status, local_path, content_fetched_at
+            FROM articles
+        '''
+        params: List[Any] = []
+        if status_filter == 'pending':
+            # 批量下载语义：未下载的都算待下载，含此前失败的，便于一键重试。
+            sql += " WHERE COALESCE(download_status, 'pending') IN ('pending', 'failed')"
+        elif status_filter and status_filter != 'all':
+            sql += " WHERE COALESCE(download_status, 'pending') = ?"
+            params.append(status_filter)
+        sql += " ORDER BY topic_id DESC"
+        if limit:
+            sql += " LIMIT ?"
+            params.append(limit)
+        self.cursor.execute(sql, params)
+        return [self._row_to_article(row) for row in self.cursor.fetchall()]
+
+    def get_article_stats(self) -> Dict[str, int]:
+        """文章下载统计：总数 / 各状态数。"""
+        stats = {'total': 0, 'downloaded': 0, 'pending': 0, 'failed': 0}
+        try:
+            self.cursor.execute("SELECT COUNT(*) FROM articles")
+            stats['total'] = self.cursor.fetchone()[0]
+            self.cursor.execute('''
+                SELECT COALESCE(download_status, 'pending'), COUNT(*)
+                FROM articles GROUP BY COALESCE(download_status, 'pending')
+            ''')
+            for status, count in self.cursor.fetchall():
+                stats[status] = count
+        except Exception as e:
+            print(f"❌ 获取文章统计失败: {e}")
+        return stats
+
+    @staticmethod
+    def _row_to_article(row: Optional[tuple]) -> Optional[Dict[str, Any]]:
+        if not row:
+            return None
+        return {
+            "topic_id": row[0],
+            "title": row[1],
+            "article_id": row[2],
+            "article_url": row[3],
+            "inline_article_url": row[4],
+            "content": row[5],
+            "content_format": row[6],
+            "download_status": row[7] or "pending",
+            "local_path": row[8],
+            "content_fetched_at": row[9],
+        }
 
     def _import_files(self, topic_id: int, files_data: List[Dict[str, Any]]):
         """导入话题文件信息"""
@@ -1137,7 +1302,8 @@ class ZSXQDatabase:
 
                 # 读取文章信息（如有）
                 self.cursor.execute('''
-                    SELECT title, article_id, article_url, inline_article_url
+                    SELECT title, article_id, article_url, inline_article_url,
+                           content, content_format, download_status, local_path
                     FROM articles
                     WHERE topic_id = ?
                     LIMIT 1
@@ -1148,7 +1314,11 @@ class ZSXQDatabase:
                         "title": article_row[0],
                         "article_id": article_row[1],
                         "article_url": article_row[2],
-                        "inline_article_url": article_row[3]
+                        "inline_article_url": article_row[3],
+                        "content": article_row[4],
+                        "content_format": article_row[5],
+                        "download_status": article_row[6] or "pending",
+                        "local_path": article_row[7]
                     }
 
                 topic_detail["talk"] = talk_data

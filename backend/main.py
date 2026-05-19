@@ -22,7 +22,7 @@ import requests
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, Response, FileResponse
+from fastapi.responses import StreamingResponse, Response, FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 import uvicorn
@@ -66,7 +66,6 @@ from .zsxq_retry import (
     should_retry_api_code,
 )
 from .zsxq_markdown_exporter import (
-    article_html_to_markdown,
     column_topic_detail_to_markdown,
     safe_filename,
     topic_detail_to_markdown,
@@ -3644,6 +3643,12 @@ async def get_topic_detail(topic_id: int, group_id: str):
             # 避免被下面的通用异常包装成 500。
             raise HTTPException(status_code=404, detail="话题不存在")
 
+        # topic_id 可能超过 JavaScript 安全整数范围（2^53-1），以数字下发会被
+        # JSON.parse 截断精度（如 82255514445152452 变成 82255514445152450）。
+        # 与 /api/groups/{group_id}/topics 一致，统一序列化为字符串。
+        if topic_detail.get("topic_id") is not None:
+            topic_detail["topic_id"] = str(topic_detail["topic_id"])
+
         return topic_detail
     except HTTPException:
         # 保留原有的状态码（例如上面的 404）
@@ -3705,26 +3710,26 @@ def _download_topic_archive_response(detail: Dict[str, Any], filename_stem: str,
     )
 
 
-def _fetch_article_markdown(article_url: str, headers: Dict[str, str], fallback_title: str) -> str:
-    """Fetch article_url and convert the returned HTML to Markdown when possible."""
-    if not article_url:
-        return ""
+def _ensure_article_content(crawler, topic_id: int) -> Optional[str]:
+    """确保话题文章正文已下载：未下载则现抓一次并存库。返回正文 HTML。"""
+    from .zsxq_article_downloader import ZSXQArticleDownloader
 
-    parsed = urlparse(article_url)
-    if parsed.scheme not in {"http", "https"}:
-        return ""
+    article_row = crawler.db.get_article_by_topic(topic_id)
+    if not article_row or not article_row.get("article_id"):
+        return None
+    if article_row.get("content"):
+        return article_row["content"]
 
+    downloader = ZSXQArticleDownloader(crawler)
     try:
-        response = requests.get(article_url, headers=headers, timeout=30, allow_redirects=True)
-        response.raise_for_status()
-        content_type = response.headers.get("content-type", "")
-        if "json" in content_type:
-            return ""
-        response.encoding = response.encoding or "utf-8"
-        return article_html_to_markdown(response.text, fallback_title=fallback_title)
-    except Exception as e:
-        log_warning(f"Failed to export article_url as Markdown: url={article_url}, error={e}")
-        return ""
+        result = downloader.download_article(article_row)
+    finally:
+        downloader.close()
+
+    if result == "downloaded":
+        refreshed = crawler.db.get_article_by_topic(topic_id)
+        return refreshed.get("content") if refreshed else None
+    return None
 
 
 @app.get("/api/topics/{topic_id}/{group_id}/export-md")
@@ -3735,6 +3740,7 @@ async def export_topic_markdown(topic_id: int, group_id: str,
 
     - format=zip（默认）：返回 README.md + assets/ 目录的 zip 包，含头像与图片，离线可读
     - format=md：返回单个 .md 文件（图片用远程 URL）
+    - 文章型话题：优先用已下载的正文；未下载且 fetch_article=true 时现抓一次并存库。
     """
     try:
         crawler = get_crawler_for_group(group_id)
@@ -3747,15 +3753,15 @@ async def export_topic_markdown(topic_id: int, group_id: str,
         article_url = article.get("article_url") or article.get("inline_article_url") or ""
         title = topic_detail.get("title") or article.get("title") or f"topic_{topic_id}"
 
-        # 仅当导出格式为 md 且明确请求拉取外部文章时，才尝试外站抓取
-        external_article_md = ""
-        if format == "md" and fetch_article and article_url:
-            external_article_md = await asyncio.to_thread(
-                _fetch_article_markdown,
-                article_url,
-                crawler.get_stealth_headers(),
-                title,
-            )
+        # 文章正文：article 是 topic_detail 内的引用，写回 content 即可被渲染。
+        if fetch_article and article.get("article_id") and not article.get("content"):
+            try:
+                fetched = await asyncio.to_thread(_ensure_article_content, crawler, topic_id)
+                if fetched:
+                    article["content"] = fetched
+                    article["content_format"] = "html"
+            except Exception as e:
+                log_warning(f"导出时抓取文章正文失败: topic_id={topic_id}, error={e}")
 
         if format == "zip":
             return _download_topic_archive_response(
@@ -3767,18 +3773,238 @@ async def export_topic_markdown(topic_id: int, group_id: str,
             )
 
         # 单 .md 模式
-        if external_article_md:
-            markdown = external_article_md.rstrip() + (
-                f"\n\n---\n\nSource: [{article.get('title') or article_url}]({article_url})\n"
-            )
-        else:
-            markdown = topic_detail_to_markdown(topic_detail, source_url=article_url or None)
-
+        markdown = topic_detail_to_markdown(topic_detail, source_url=article_url or None)
         return _download_markdown_response(markdown, f"{topic_id}_{title}")
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Export Markdown failed: {str(e)}")
+
+
+# ----------------------- 文章正文下载 -----------------------
+
+@app.get("/api/articles/stats/{group_id}")
+async def get_article_stats(group_id: str):
+    """文章正文下载统计。"""
+    try:
+        crawler = get_crawler_for_group(group_id)
+        return crawler.db.get_article_stats()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取文章统计失败: {str(e)}")
+
+
+@app.get("/api/articles/{group_id}")
+async def list_articles(group_id: str, status: str = "all", limit: Optional[int] = None):
+    """文章列表（含下载状态）。status: all/pending/downloaded/failed。"""
+    try:
+        crawler = get_crawler_for_group(group_id)
+        articles = crawler.db.get_articles_for_download(status_filter=status, limit=limit)
+        # 不回传正文，列表只需元数据与状态。
+        for a in articles:
+            a.pop("content", None)
+        return {"total": len(articles), "articles": articles}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取文章列表失败: {str(e)}")
+
+
+@app.get("/api/articles/status/{group_id}/{topic_id}")
+async def get_article_status(group_id: str, topic_id: int):
+    """单篇文章下载状态。"""
+    try:
+        crawler = get_crawler_for_group(group_id)
+        article = crawler.db.get_article_by_topic(topic_id)
+        if not article:
+            raise HTTPException(status_code=404, detail="该话题没有关联文章")
+        return {
+            "topic_id": topic_id,
+            "article_id": article.get("article_id"),
+            "title": article.get("title"),
+            "download_status": article.get("download_status") or "pending",
+            "has_content": bool(article.get("content")),
+            "local_path": article.get("local_path"),
+            "content_fetched_at": article.get("content_fetched_at"),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取文章状态失败: {str(e)}")
+
+
+@app.get("/api/articles/view/{group_id}/{topic_id}")
+async def view_article(group_id: str, topic_id: int):
+    """以独立 HTML 页面渲染已下载的文章正文，可直接在浏览器打开，无需登录知识星球。
+
+    正文图片优先引用本地已缓存的副本（下载文章时落地到 {group_dir}/images），
+    缓存缺失时回退到知识星球远程地址。
+    """
+    import html as html_module
+    import re as re_module
+    try:
+        crawler = get_crawler_for_group(group_id)
+        article = crawler.db.get_article_by_topic(topic_id)
+        if not article:
+            raise HTTPException(status_code=404, detail="该话题没有关联文章")
+        content = article.get("content")
+        if not content:
+            raise HTTPException(status_code=404, detail="文章正文尚未下载")
+
+        # 把正文里的远程图片地址替换为本地缓存图片的访问地址。
+        cache_manager = get_image_cache_manager(group_id)
+
+        def _localize_img(match):
+            url = match.group(1)
+            if not url.startswith("http"):
+                return match.group(0)
+            cached = cache_manager.get_cached_path(url)
+            if cached and cached.exists():
+                local_url = f"/api/groups/{group_id}/images/{cached.name}"
+                return match.group(0).replace(url, local_url, 1)
+            return match.group(0)
+
+        content = re_module.sub(
+            r"""<img\b[^>]*?\bsrc=["']([^"']+)["']""", _localize_img, content
+        )
+
+        title = html_module.escape(article.get("title") or f"文章 {topic_id}")
+
+        # 文章发布日期取自话题的 create_time（ISO 时间戳）。
+        publish_date = ""
+        try:
+            crawler.db.cursor.execute(
+                "SELECT create_time FROM topics WHERE topic_id = ?", (topic_id,)
+            )
+            row = crawler.db.cursor.fetchone()
+            if row and row[0] and "T" in row[0]:
+                date_part, _, time_part = row[0].partition("T")
+                publish_date = f"{date_part} {time_part[:5]}".strip()
+            elif row and row[0]:
+                publish_date = str(row[0])
+        except Exception:
+            publish_date = ""
+
+        source = article.get("article_url") or article.get("inline_article_url") or ""
+        meta_parts = []
+        if publish_date:
+            meta_parts.append(f"发布于 {html_module.escape(publish_date)}")
+        if source:
+            meta_parts.append(
+                f'<a href="{html_module.escape(source)}" target="_blank" '
+                f'rel="noopener noreferrer">查看知识星球原文</a>'
+            )
+        source_link = (
+            f'<p class="source">{" · ".join(meta_parts)}</p>' if meta_parts else ""
+        )
+        page = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+  body {{ max-width: 760px; margin: 0 auto; padding: 32px 20px 64px;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: #1f1f1f; line-height: 1.8; }}
+  h1 {{ font-size: 24px; line-height: 1.4; }}
+  .source {{ color: #888; font-size: 13px; margin-bottom: 24px; }}
+  .source a {{ color: #2563eb; }}
+  .article-body img {{ max-width: 100%; height: auto; }}
+  .article-body p {{ margin: 0.6em 0; }}
+  pre, code {{ background: #f5f5f5; border-radius: 4px; }}
+  pre {{ padding: 12px; overflow-x: auto; }}
+</style>
+</head>
+<body>
+<h1>{title}</h1>
+{source_link}
+<div class="article-body">{content}</div>
+</body>
+</html>"""
+        return HTMLResponse(content=page)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"渲染文章失败: {str(e)}")
+
+
+@app.post("/api/articles/download-single/{group_id}/{topic_id}")
+async def download_single_article(group_id: str, topic_id: int, force: bool = False):
+    """下载单篇文章正文（同步执行，文章正文体量小）。"""
+    try:
+        crawler = get_crawler_for_group(group_id)
+        article = crawler.db.get_article_by_topic(topic_id)
+        if not article:
+            raise HTTPException(status_code=404, detail="该话题没有关联文章")
+
+        from .zsxq_article_downloader import ZSXQArticleDownloader
+        downloader = ZSXQArticleDownloader(crawler)
+        try:
+            result = await asyncio.to_thread(downloader.download_article, article, force)
+        finally:
+            downloader.close()
+
+        refreshed = crawler.db.get_article_by_topic(topic_id)
+        return {
+            "topic_id": topic_id,
+            "result": result,
+            "download_status": (refreshed or {}).get("download_status"),
+            "local_path": (refreshed or {}).get("local_path"),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"下载文章失败: {str(e)}")
+
+
+@app.post("/api/articles/download/{group_id}")
+async def download_articles(group_id: str, background_tasks: BackgroundTasks,
+                            status: str = "pending", max_articles: Optional[int] = None,
+                            force: bool = False):
+    """批量下载文章正文（后台任务）。"""
+    try:
+        task_id = create_task("download_articles", "下载文章正文")
+
+        def run_article_download_task(task_id: str, group_id: str):
+            try:
+                update_task(task_id, "running", "开始下载文章正文...")
+
+                def log_callback(message: str):
+                    add_task_log(task_id, message)
+
+                def stop_check():
+                    return is_task_stopped(task_id)
+
+                crawler = get_crawler_for_group(group_id, log_callback)
+
+                from .zsxq_article_downloader import ZSXQArticleDownloader
+                downloader = ZSXQArticleDownloader(
+                    crawler, log_callback=log_callback, stop_check_func=stop_check
+                )
+                try:
+                    if is_task_stopped(task_id):
+                        add_task_log(task_id, "🛑 任务在初始化过程中被停止")
+                        return
+                    result = downloader.download_articles_batch(
+                        status_filter=status, max_articles=max_articles, force=force
+                    )
+                finally:
+                    downloader.close()
+
+                if is_task_stopped(task_id):
+                    return
+                update_task(task_id, "completed", "文章正文下载完成", result)
+            except Exception as e:
+                if not is_task_stopped(task_id):
+                    add_task_log(task_id, f"❌ 文章下载失败: {str(e)}")
+                    update_task(task_id, "failed", f"文章下载失败: {str(e)}")
+
+        background_tasks.add_task(run_article_download_task, task_id, group_id)
+        return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"创建文章下载任务失败: {str(e)}")
 
 
 @app.post("/api/topics/{topic_id}/{group_id}/refresh")

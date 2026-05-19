@@ -272,6 +272,52 @@ def _resolve(url: str, kind: str, resolver: Optional[AssetResolver]) -> str:
         return url
 
 
+def article_content_to_markdown(content_html: Optional[str],
+                                 *, asset_resolver: Optional[AssetResolver] = None) -> str:
+    """将文章正文 HTML 片段转换为 Markdown。
+
+    输入是文章正文 API 返回的内容片段（非整页 HTML）。<img> 经 asset_resolver 处理，
+    ZIP 模式下会把图片下载进 assets/，单 .md 模式保留远程 URL。
+    """
+    if not content_html:
+        return ""
+
+    body = str(content_html)
+    body = re.sub(r"<script[^>]*>.*?</script>", "", body, flags=re.IGNORECASE | re.DOTALL)
+    body = re.sub(r"<style[^>]*>.*?</style>", "", body, flags=re.IGNORECASE | re.DOTALL)
+
+    def _img_sub(m: "re.Match") -> str:
+        url = html.unescape(m.group(1))
+        resolved = _resolve(url, "image", asset_resolver)
+        return f"\n\n![]({resolved})\n\n"
+
+    body = re.sub(
+        r'<img[^>]+src=["\']([^"\']+)["\'][^>]*>',
+        _img_sub,
+        body,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    for level in (1, 2, 3, 4):
+        body = re.sub(
+            rf"<h{level}[^>]*>(.*?)</h{level}>",
+            lambda m, lv=level: f"\n\n{'#' * lv} {m.group(1)}\n\n",
+            body,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+    body = re.sub(r"<li[^>]*>(.*?)</li>", r"\n- \1", body, flags=re.IGNORECASE | re.DOTALL)
+    body = re.sub(
+        r"<blockquote[^>]*>(.*?)</blockquote>",
+        lambda m: "\n\n" + "\n".join(
+            f"> {ln}" for ln in m.group(1).strip().splitlines()
+        ) + "\n\n",
+        body,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    markdown = html_to_markdown(body)
+    return markdown + "\n" if markdown else ""
+
+
 def _avatar_md_resolved(owner: Optional[Dict[str, Any]], resolver: Optional[AssetResolver],
                         size: int = 20) -> str:
     if not owner:
@@ -474,6 +520,14 @@ def topic_detail_to_markdown(detail: Dict[str, Any], source_url: Optional[str] =
         if article_url:
             label = article.get("title") or article_url
             lines.append(f"🔗 **关联文章**：[{label}]({article_url})")
+            lines.append("")
+        article_content = article.get("content")
+        if article_content:
+            if article.get("content_format") == "markdown":
+                lines.append(str(article_content).strip())
+            else:
+                lines.append(article_content_to_markdown(
+                    article_content, asset_resolver=asset_resolver))
             lines.append("")
         _append_images(lines, talk.get("images"), "图片", asset_resolver)
         _append_files(lines, talk.get("files"))

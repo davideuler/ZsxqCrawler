@@ -239,6 +239,8 @@ export default function GroupDetailPage() {
   const [clearingCache, setClearingCache] = useState(false);
   const [fileStatuses, setFileStatuses] = useState<Map<number, FileStatus>>(new Map());
   const [downloadingFiles, setDownloadingFiles] = useState<Set<number>>(new Set());
+  const [downloadingArticles, setDownloadingArticles] = useState<Set<string>>(new Set());
+  const [articleBatchLoading, setArticleBatchLoading] = useState<boolean>(false);
 
   // 账号相关
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -1253,6 +1255,52 @@ const [latestDialogOpen, setLatestDialogOpen] = useState<boolean>(false);
     }
   };
 
+  // 批量下载所有未下载的文章正文
+  const handleDownloadAllArticles = async () => {
+    if (articleBatchLoading) return;
+    setArticleBatchLoading(true);
+    try {
+      const response = await apiClient.downloadArticles(groupId, 'pending') as any;
+      toast.success(`文章批量下载任务已创建: ${response.task_id}`);
+      setCurrentTaskId(response.task_id);
+      setActiveTab('logs');
+    } catch (error) {
+      toast.error(`创建文章下载任务失败: ${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      setArticleBatchLoading(false);
+    }
+  };
+
+  // 下载单篇文章正文：拉取正文存库后刷新该话题详情
+  const downloadSingleArticle = async (topicId: number | string) => {
+    const tid = String(topicId);
+    if (downloadingArticles.has(tid)) {
+      return;
+    }
+    setDownloadingArticles(prev => new Set(prev).add(tid));
+    try {
+      const response = await apiClient.downloadSingleArticle(groupId, tid);
+      if (response.result === 'downloaded') {
+        toast.success('文章正文下载完成');
+      } else if (response.result === 'skipped') {
+        toast.info('文章正文已下载');
+      } else {
+        toast.error('文章正文下载失败，请查看后端日志');
+      }
+      // 刷新该话题详情，使下载状态与正文生效
+      const detail = await apiClient.getTopicDetail(tid, groupId);
+      setTopicDetails(prev => new Map(prev).set(tid, detail));
+    } catch (error) {
+      toast.error(`文章下载失败: ${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      setDownloadingArticles(prev => {
+        const newSet = new Set(prev);
+        newSet.delete(tid);
+        return newSet;
+      });
+    }
+  };
+
   // 切换内容展开状态
   const toggleContent = (topicId: number | string) => {
     const key = String(topicId);
@@ -1612,20 +1660,59 @@ const [latestDialogOpen, setLatestDialogOpen] = useState<boolean>(false);
             </div>
 
             {/* 文章链接（适配 talk.article） */}
-            {topicDetail?.talk?.article && (
-              <div className="bg-blue-50 border border-blue-200 rounded-md p-2 mt-2">
-                <a
-                  href={(topicDetail.talk.article.article_url || topicDetail.talk.article.inline_article_url) as string}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-sm text-blue-600 hover:text-blue-800 inline-flex items-center gap-1"
-                  title={topicDetail.talk.article.title || '查看文章'}
-                >
-                  <ExternalLink className="w-3 h-3" />
-                  {topicDetail.talk.article.title || '查看文章'}
-                </a>
-              </div>
-            )}
+            {topicDetail?.talk?.article && (() => {
+              const article = topicDetail.talk.article;
+              // topic_id 超过 JS 安全整数范围，必须用字符串。列表项 topic.topic_id
+              // 始终是字符串，优先采用，避免精度丢失导致请求到错误的话题。
+              const tid = String(topic.topic_id || topicDetail.topic_id);
+              const status = article.download_status || 'pending';
+              const downloaded = status === 'downloaded' || !!article.content;
+              const isDownloading = downloadingArticles.has(tid);
+              return (
+                <div className="bg-blue-50 border border-blue-200 rounded-md p-2 mt-2 flex items-center justify-between gap-2 flex-wrap">
+                  <a
+                    href={(article.article_url || article.inline_article_url) as string}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-sm text-blue-600 hover:text-blue-800 inline-flex items-center gap-1"
+                    title={article.title || '查看文章'}
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    {article.title || '查看文章'}
+                  </a>
+                  <div className="flex items-center gap-2">
+                    {downloaded && (
+                      <a
+                        href={apiClient.getArticleViewUrl(groupId, tid)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs px-2 py-0.5 rounded border border-green-300 text-green-700 hover:bg-green-100 inline-flex items-center gap-1"
+                        title="在浏览器直接阅读已下载的正文，无需登录知识星球"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        本地阅读
+                      </a>
+                    )}
+                    <span className={`text-xs ${
+                      downloaded ? 'text-green-600' : status === 'failed' ? 'text-red-500' : 'text-gray-500'
+                    }`}>
+                      {downloaded ? '✓ 已下载正文' : status === 'failed' ? '下载失败' : '正文未下载'}
+                    </span>
+                    <button
+                      onClick={() => downloadSingleArticle(tid)}
+                      disabled={isDownloading}
+                      className="text-xs px-2 py-0.5 rounded border border-blue-300 text-blue-600 hover:bg-blue-100 disabled:opacity-50 inline-flex items-center gap-1"
+                      title="拉取文章正文并保存到本地"
+                    >
+                      {isDownloading
+                        ? <Loader2 className="w-3 h-3 animate-spin" />
+                        : <Download className="w-3 h-3" />}
+                      {isDownloading ? '下载中' : downloaded ? '重新下载' : '下载正文'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* 话题图片 */}
             {topicDetail?.talk?.images && topicDetail.talk.images.length > 0 && (
@@ -2892,6 +2979,29 @@ const [latestDialogOpen, setLatestDialogOpen] = useState<boolean>(false);
                             {fileLoading === 'download-count' ? '执行中...' : '开始'}
                           </Button>
                         )}
+                      </div>
+
+                      {/* 下载文章正文 */}
+                      <div className="border rounded-lg p-3 border-gray-200">
+                        <div className="flex items-center justify-between mb-2">
+                          <div className="flex items-center gap-2">
+                            <BookOpen className="h-3 w-3 text-emerald-600" />
+                            <span className="text-xs font-medium text-gray-600">
+                              文章正文
+                            </span>
+                          </div>
+                        </div>
+                        <Button
+                          size="sm"
+                          className="w-full h-7 text-xs bg-emerald-600 hover:bg-emerald-700"
+                          onClick={handleDownloadAllArticles}
+                          disabled={articleBatchLoading}
+                        >
+                          {articleBatchLoading ? '执行中...' : '下载全部文章正文'}
+                        </Button>
+                        <div className="mt-2 text-xs text-gray-500">
+                          拉取「文章」型话题的正文并保存到本地，导出时一并带上。
+                        </div>
                       </div>
 
                       {/* 下载间隔设置 */}

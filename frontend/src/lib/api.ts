@@ -415,6 +415,11 @@ class ApiClient {
     return `${this.baseUrl}/api/topics/${id}/${groupId}/export-md?${params.toString()}`;
   }
 
+  // 已下载文章的独立查看链接，可直接在浏览器打开，无需登录知识星球。
+  getArticleViewUrl(groupId: number | string, topicId: number | string): string {
+    return `${this.baseUrl}/api/articles/view/${groupId}/${topicId}`;
+  }
+
   async deleteSingleTopic(groupId: number | string, topicId: number | string) {
     return this.request(`/api/topics/${topicId}/${groupId}`, {
       method: 'DELETE',
@@ -539,6 +544,55 @@ class ApiClient {
       file_size: fileSize.toString(),
     });
     return this.request(`/api/files/check-local/${groupId}?${params}`);
+  }
+
+  // 文章正文下载
+  async getArticleStats(groupId: number | string): Promise<{
+    total: number; downloaded: number; pending: number; failed: number;
+  }> {
+    return this.request(`/api/articles/stats/${groupId}`);
+  }
+
+  async getArticleStatus(groupId: number | string, topicId: number | string): Promise<{
+    topic_id: number;
+    article_id: string | null;
+    title: string | null;
+    download_status: string;
+    has_content: boolean;
+    local_path: string | null;
+    content_fetched_at: string | null;
+  }> {
+    return this.request(`/api/articles/status/${groupId}/${topicId}`);
+  }
+
+  async downloadSingleArticle(groupId: number | string, topicId: number | string,
+                              force: boolean = false): Promise<{
+    topic_id: number; result: string; download_status: string; local_path: string | null;
+  }> {
+    const params = force ? '?force=true' : '';
+    return this.request(`/api/articles/download-single/${groupId}/${topicId}${params}`, {
+      method: 'POST',
+    });
+  }
+
+  async downloadArticles(groupId: number | string, status: string = 'pending',
+                         maxArticles?: number, force: boolean = false): Promise<TaskCreateResponse> {
+    const params = new URLSearchParams({ status });
+    if (maxArticles !== undefined) params.append('max_articles', maxArticles.toString());
+    if (force) params.append('force', 'true');
+    return this.request(`/api/articles/download/${groupId}?${params}`, {
+      method: 'POST',
+    });
+  }
+
+  async listArticles(groupId: number | string, status: string = 'all'): Promise<{
+    total: number;
+    articles: Array<{
+      topic_id: number; title: string | null; article_id: string | null;
+      article_url: string | null; download_status: string; local_path: string | null;
+    }>;
+  }> {
+    return this.request(`/api/articles/${groupId}?status=${status}`);
   }
 
   // 数据查询
